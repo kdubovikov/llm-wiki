@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import difflib
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,7 +10,7 @@ from typing import Any
 from .frontmatter import ensure_required_metadata, load_page, normalize_metadata
 from .gitops import checkpoint, is_git_repo
 from .indexing import inspect_vault
-from .links import extract_wikilinks, link_graph
+from .links import extract_wikilinks
 from .markdown import (
     append_to_section,
     ensure_section,
@@ -29,7 +31,11 @@ class ReviewAction:
     detail: str
 
 
-def run_review(vault: Path, apply_changes: bool) -> dict[str, Any]:
+def run_review(
+    vault: Path,
+    apply_changes: bool,
+    dry_run: bool = False,
+) -> dict[str, Any]:
     validation = validate_vault(vault)
     inspection = inspect_vault(vault)
     recommendations = build_recommendations(vault)
@@ -42,6 +48,12 @@ def run_review(vault: Path, apply_changes: bool) -> dict[str, Any]:
         "git": {},
         "index_refresh_recommended": True,
     }
+
+    if dry_run:
+        planned = apply_review_fixes(vault, dry_run=True)
+        report["dry_run"] = True
+        report["would_apply_actions"] = [action.__dict__ for action in planned]
+        return report
 
     if not apply_changes:
         return report
@@ -68,26 +80,29 @@ def run_review(vault: Path, apply_changes: bool) -> dict[str, Any]:
     return report
 
 
-def apply_review_fixes(vault: Path) -> list[ReviewAction]:
+def apply_review_fixes(vault: Path, dry_run: bool = False) -> list[ReviewAction]:
     pages = canonical_markdown_files(vault)
-    graph = link_graph(vault)
+    loaded = [(path, load_page(path)) for path in pages]
+
     metadata_by_id: dict[str, dict[str, Any]] = {}
     path_by_id: dict[str, Path] = {}
-    for path in pages:
-        page = load_page(path)
+    for path, page in loaded:
         page_id = str(page.metadata.get("id", "")).strip()
         if page_id:
             metadata_by_id[page_id] = page.metadata
             path_by_id[page_id] = path
 
     topic_tags_by_id = {
-        page_id: {tag for tag in (metadata.get("tags") or []) if str(tag).startswith("topic:")}
+        page_id: {
+            tag
+            for tag in (metadata.get("tags") or [])
+            if str(tag).startswith(("topic:", "topic/"))
+        }
         for page_id, metadata in metadata_by_id.items()
     }
 
     actions: list[ReviewAction] = []
-    for path in pages:
-        page = load_page(path)
+    for path, page in loaded:
         changed = False
         page_actions: list[ReviewAction] = []
         relative = str(path.relative_to(vault))
@@ -144,10 +159,165 @@ def apply_review_fixes(vault: Path) -> list[ReviewAction]:
                     page_actions.append(ReviewAction(relative, "add_related_candidate", candidate_id))
 
         if changed:
-            page.write()
+            if not dry_run:
+                page.write()
             actions.extend(page_actions)
 
     return actions
+
+
+def _normalized_body(body: str) -> str:
+    return " ".join(body.split()).lower()
+
+
+def _keeper_sort_key(path: Path) -> tuple[int, int, str]:
+    """Prefer pages without a `-N` suffix; break ties by shorter stem then lex."""
+    stem = path.stem
+    match = re.search(r"-(\d+)$", stem)
+    return (
+        1 if match else 0,
+        int(match.group(1)) if match else 0,
+        len(stem),
+    )
+
+
+def find_duplicate_groups(vault: Path, threshold: float = 0.9) -> dict[str, Any]:
+    """Group canonical pages by title and score pairwise body similarity."""
+
+    groups: list[dict[str, Any]] = []
+    buckets: defaultdict[str, list[tuple[Path, Any]]] = defaultdict(list)
+    for path in canonical_markdown_files(vault):
+        try:
+            page = load_page(path)
+        except Exception:  # noqa: BLE001
+            continue
+        title = str(page.metadata.get("title") or "").strip().lower()
+        if title:
+            buckets[title].append((path, page))
+
+    for title_lower, members in buckets.items():
+        if len(members) < 2:
+            continue
+        members_sorted = sorted(members, key=lambda pp: _keeper_sort_key(pp[0]))
+        pairs: list[dict[str, Any]] = []
+        max_ratio = 0.0
+        for i in range(len(members_sorted)):
+            for j in range(i + 1, len(members_sorted)):
+                a_path, a_page = members_sorted[i]
+                b_path, b_page = members_sorted[j]
+                ratio = difflib.SequenceMatcher(
+                    None, _normalized_body(a_page.body), _normalized_body(b_page.body)
+                ).ratio()
+                max_ratio = max(max_ratio, ratio)
+                pairs.append(
+                    {
+                        "a": str(a_path.relative_to(vault)),
+                        "b": str(b_path.relative_to(vault)),
+                        "similarity": round(ratio, 3),
+                        "is_duplicate": ratio >= threshold,
+                    }
+                )
+        groups.append(
+            {
+                "title": members_sorted[0][1].metadata.get("title"),
+                "members": [str(p.relative_to(vault)) for p, _ in members_sorted],
+                "max_similarity": round(max_ratio, 3),
+                "pairs": pairs,
+            }
+        )
+    groups.sort(key=lambda g: -g["max_similarity"])
+    return {"groups": groups, "threshold": threshold}
+
+
+def apply_duplicate_fixes(
+    vault: Path, threshold: float = 0.9
+) -> dict[str, Any]:
+    """For each duplicate group, delete near-dup members and alias their ids."""
+
+    report = find_duplicate_groups(vault, threshold)
+    deleted: list[dict[str, Any]] = []
+    aliased: list[dict[str, Any]] = []
+    for group in report["groups"]:
+        if group["max_similarity"] < threshold:
+            continue
+        member_paths = [vault / member for member in group["members"]]
+        keeper_path = member_paths[0]
+        keeper_page = load_page(keeper_path)
+        keeper_aliases = keeper_page.metadata.get("aliases") or []
+        if not isinstance(keeper_aliases, list):
+            keeper_aliases = [keeper_aliases]
+        keeper_normalized = _normalized_body(keeper_page.body)
+        dirty = False
+        for other_path in member_paths[1:]:
+            other_page = load_page(other_path)
+            ratio = difflib.SequenceMatcher(
+                None, keeper_normalized, _normalized_body(other_page.body)
+            ).ratio()
+            if ratio < threshold:
+                continue
+            other_id = str(other_page.metadata.get("id") or "").strip()
+            if other_id and other_id not in [str(a) for a in keeper_aliases]:
+                keeper_aliases.append(other_id)
+                aliased.append(
+                    {
+                        "keeper": str(keeper_path.relative_to(vault)),
+                        "alias": other_id,
+                    }
+                )
+                dirty = True
+            other_path.unlink()
+            deleted.append(
+                {
+                    "path": str(other_path.relative_to(vault)),
+                    "keeper": str(keeper_path.relative_to(vault)),
+                    "similarity": round(ratio, 3),
+                }
+            )
+        if dirty:
+            keeper_page.metadata["aliases"] = keeper_aliases
+            keeper_page.write()
+    report.update({"deleted": deleted, "aliased": aliased})
+    return report
+
+
+def apply_title_disambiguation(vault: Path) -> dict[str, Any]:
+    """Append a filename- or parent-derived suffix to titles that collide.
+
+    For pages tagged `type/notion-subpage` with a `<parent>__...` filename,
+    the suffix is ` — <parent-slug>`. For everything else, the suffix is
+    the filename stem in parentheses.
+    """
+
+    buckets: defaultdict[str, list[tuple[Path, Any]]] = defaultdict(list)
+    for path in canonical_markdown_files(vault):
+        try:
+            page = load_page(path)
+        except Exception:  # noqa: BLE001
+            continue
+        title = str(page.metadata.get("title") or "").strip()
+        if title:
+            buckets[title.lower()].append((path, page))
+
+    touched: list[dict[str, Any]] = []
+    for title_lower, members in buckets.items():
+        if len(members) < 2:
+            continue
+        for path, page in members:
+            tags = [str(tag) for tag in (page.metadata.get("tags") or [])]
+            current = str(page.metadata.get("title") or "").strip()
+            if "type/notion-subpage" in tags and "__" in path.stem:
+                suffix = f" — {path.stem.split('__', 1)[0]}"
+            else:
+                suffix = f" ({path.stem})"
+            if suffix in current:
+                continue
+            new_title = current + suffix
+            page.metadata["title"] = new_title
+            page.write()
+            touched.append(
+                {"path": str(path.relative_to(vault)), "new_title": new_title}
+            )
+    return {"disambiguated": touched}
 
 
 def build_recommendations(vault: Path) -> list[dict[str, Any]]:
