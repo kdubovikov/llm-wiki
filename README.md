@@ -6,6 +6,8 @@
 - an installable Codex skill for ingest, query, thread capture, and review workflows
 - a separate live vault selected with `LLM_WIKI_ROOT` or `--vault`
 
+For using this pattern as a finance/strategy knowledge base (long books, papers, agent-driven implementation), see [docs/finance-kb-survey.md](docs/finance-kb-survey.md).
+
 ## Install
 
 ```bash
